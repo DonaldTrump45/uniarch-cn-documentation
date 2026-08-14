@@ -1,219 +1,384 @@
-package main // Defines this file as part of the main executable package.
+// Package main implements a small command-line tool that scans Uniarch's
+// publicly accessible documentation pages, finds links to PDF files, and
+// downloads any PDFs that are not already present in the local PDFs/
+// directory.
+package main
 
-import ( // Starts the import section for the packages used by the program.
-	"fmt"           // Provides formatted printing to the terminal.
-	"io"            // Provides functions for reading and copying data streams.
-	"net/http"      // Provides HTTP client functionality for downloading web pages and PDFs.
-	"net/url"       // Provides URL parsing and URL resolution functionality.
-	"os"            // Provides filesystem operations such as creating directories and files.
-	"path/filepath" // Provides functions for safely working with filesystem paths.
-	"regexp"        // Provides regular-expression functionality for finding PDF links.
-	"strings"       // Provides string manipulation functions.
-) // Ends the import section.
+import (
+	"context"
+	"crypto/sha1"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+)
 
-const baseURL = "https://www.uniarch.cn" // Defines the base website URL used for relative PDF links.
+const (
+	// outputDir is the local directory where downloaded PDFs are stored.
+	outputDir = "PDFs"
 
-var pages = []string{ // Creates a list containing the Uniarch pages that will be scanned.
-	"https://www.uniarch.cn/Support/Download/Product_Resource/Network_Cameras/", // Defines the Network Cameras download page.
-	"https://www.uniarch.cn/Support/Download/Brochures/",                        // Defines the Brochures download page.
-} // Ends the list of pages.
+	// userAgent is sent with every request to reduce the chance of being
+	// blocked by simple server-side bot filtering.
+	userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36"
 
-func main() { // Defines the main function where program execution starts.
-	// Create PDFs directory if it doesn't exist. // Explains that the destination directory will be created when necessary.
-	if err := os.MkdirAll("PDFs", 0755); err != nil { // Creates the PDFs directory and checks whether an error occurred.
-		fmt.Printf("Failed to create PDFs directory: %v\n", err) // Prints the directory creation error.
-		return                                                   // Stops the program because downloading cannot continue without the directory.
-	} // Ends the directory creation error check.
+	// requestTimeout bounds how long a single HTTP request is allowed to run.
+	requestTimeout = 30 * time.Second
 
-	seen := make(map[string]bool) // Creates a map for remembering PDF URLs that have already been processed.
+	// maxDownloadAttempts is how many times a single PDF download is retried
+	// before it is reported as failed.
+	maxDownloadAttempts = 3
+)
 
-	for _, pageURL := range pages { // Loops through every Uniarch page in the pages list.
-		fmt.Printf("\nScanning: %s\n", pageURL) // Prints the page currently being scanned.
+// pages lists the publicly accessible Uniarch documentation pages that are
+// scanned for PDF links. Add more URLs here to expand coverage.
+var pages = []string{
+	"https://www.uniarch.cn/Support/Download/Product_Resource/Network_Cameras/",
+	"https://www.uniarch.cn/Support/Download/Brochures/",
+}
 
-		pdfURLs, err := findPDFURLs(pageURL) // Downloads the page and extracts all PDF URLs from its HTML.
-		if err != nil {                      // Checks whether scanning the page produced an error.
-			fmt.Printf("Failed to scan page: %v\n", err) // Prints the scanning error.
-			continue                                     // Skips this page and continues with the next page.
-		} // Ends the scanning error check.
+// pdfHrefPattern matches href attribute values that point to a .pdf file,
+// optionally followed by a query string, e.g. href="file.pdf?v=2".
+var pdfHrefPattern = regexp.MustCompile(`(?i)href\s*=\s*["']([^"']+\.pdf(?:\?[^"']*)?)["']`)
 
-		fmt.Printf("Found %d PDF(s)\n", len(pdfURLs)) // Displays how many PDFs were found on the page.
+// invalidFilenameChars matches any run of one or more characters that are
+// NOT lowercase ASCII letters, digits, underscores, or hyphens.
+var invalidFilenameChars = regexp.MustCompile(`[^a-z0-9_-]+`)
 
-		for _, pdfURL := range pdfURLs { // Loops through every PDF URL found on the current page.
-			if seen[pdfURL] { // Checks whether this PDF URL was already processed.
-				continue // Skips duplicate PDF URLs.
-			} // Ends the duplicate URL check.
+// repeatedSeparators matches a run of two or more consecutive "_" and/or "-"
+// characters so it can be collapsed down to a single separator. This
+// guarantees a special character is never repeated back-to-back in a
+// generated filename.
+var repeatedSeparators = regexp.MustCompile(`[_-]{2,}`)
 
-			seen[pdfURL] = true // Marks this PDF URL as processed.
+// downloadStatus describes the outcome of a single downloadPDF call.
+type downloadStatus int
 
-			if err := downloadPDF(pdfURL); err != nil { // Attempts to download the PDF and checks for errors.
-				fmt.Printf("ERROR: %v\n", err) // Prints the download error without stopping the entire program.
-			} // Ends the download error check.
-		} // Ends the PDF URL loop.
-	} // Ends the page loop.
-} // Ends the main function.
+const (
+	downloadCompleted downloadStatus = iota
+	downloadSkipped
+)
 
-func findPDFURLs(pageURL string) ([]string, error) { // Defines a function that finds PDF URLs on a webpage.
-	client := &http.Client{} // Creates an HTTP client for making the webpage request.
+func main() {
+	// Allow Ctrl+C / SIGTERM to stop the run cleanly instead of leaving a
+	// half-written .part file or a corrupt-looking process exit.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	req, err := http.NewRequest("GET", pageURL, nil) // Creates an HTTP GET request for the supplied page URL.
-	if err != nil {                                  // Checks whether creating the request failed.
-		return nil, err // Returns the error to the caller.
-	} // Ends the request creation error check.
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		fmt.Printf("Failed to create %s directory: %v\n", outputDir, err)
+		os.Exit(1)
+	}
 
-	req.Header.Set("User-Agent", "Mozilla/5.0") // Makes the request look like it came from a normal web browser.
+	client := &http.Client{Timeout: requestTimeout}
 
-	resp, err := client.Do(req) // Sends the HTTP request to the Uniarch website.
-	if err != nil {             // Checks whether the HTTP request failed.
-		return nil, err // Returns the HTTP error to the caller.
-	} // Ends the HTTP request error check.
+	seenURLs := make(map[string]bool)        // PDF URLs already processed this run.
+	usedFilenames := make(map[string]string) // sanitized filename -> URL that claimed it.
 
-	defer resp.Body.Close() // Ensures the HTTP response body is closed when this function finishes.
+	var totalFound, totalDownloaded, totalSkipped, totalFailed int
 
-	if resp.StatusCode != http.StatusOK { // Checks whether the server returned HTTP 200 OK.
-		return nil, fmt.Errorf("HTTP status %d", resp.StatusCode) // Returns an error containing the server's HTTP status.
-	} // Ends the HTTP status check.
+pageLoop:
+	for _, pageURL := range pages {
+		select {
+		case <-ctx.Done():
+			break pageLoop
+		default:
+		}
 
-	body, err := io.ReadAll(resp.Body) // Reads the complete HTML response into memory.
-	if err != nil {                    // Checks whether reading the HTML failed.
-		return nil, err // Returns the read error to the caller.
-	} // Ends the HTML reading error check.
+		fmt.Printf("\nScanning: %s\n", pageURL)
 
-	html := string(body) // Converts the downloaded HTML bytes into a string.
+		pdfURLs, err := findPDFURLs(ctx, client, pageURL)
+		if err != nil {
+			fmt.Printf("Failed to scan page: %v\n", err)
+			continue
+		}
 
-	// Find href values ending in .pdf. // Explains that the following regular expression searches for PDF links.
-	re := regexp.MustCompile(`(?i)href\s*=\s*["']([^"']+\.pdf(?:\?[^"']*)?)["']`) // Creates a case-insensitive regex that extracts PDF href values.
+		fmt.Printf("Found %d PDF(s)\n", len(pdfURLs))
+		totalFound += len(pdfURLs)
 
-	matches := re.FindAllStringSubmatch(html, -1) // Searches the entire HTML document for every matching PDF link.
+		for _, pdfURL := range pdfURLs {
+			if seenURLs[pdfURL] {
+				continue
+			}
+			seenURLs[pdfURL] = true
 
-	var pdfURLs []string // Creates an empty list that will contain the discovered PDF URLs.
+			status, err := downloadPDF(ctx, client, pdfURL, usedFilenames)
+			switch {
+			case err != nil:
+				fmt.Printf("[ERROR] %s: %v\n", pdfURL, err)
+				totalFailed++
+			case status == downloadSkipped:
+				totalSkipped++
+			case status == downloadCompleted:
+				totalDownloaded++
+			}
+		}
+	}
 
-	for _, match := range matches { // Loops through every regex match found in the HTML.
-		if len(match) < 2 { // Makes sure the regex match contains the captured URL.
-			continue // Skips invalid matches.
-		} // Ends the match validation.
+	if ctx.Err() != nil {
+		fmt.Println("\nInterrupted.")
+	}
+	fmt.Printf("\nDone. Found: %d, Downloaded: %d, Skipped: %d, Failed: %d\n",
+		totalFound, totalDownloaded, totalSkipped, totalFailed)
+}
 
-		href := strings.TrimSpace(match[1]) // Gets the PDF href and removes unnecessary whitespace.
+// findPDFURLs downloads pageURL and returns the absolute, de-duplicated URLs
+// of every PDF link found in its HTML.
+func findPDFURLs(ctx context.Context, client *http.Client, pageURL string) ([]string, error) {
+	body, err := fetch(ctx, client, pageURL)
+	if err != nil {
+		return nil, err
+	}
 
-		fullURL, err := makeAbsoluteURL(href, pageURL) // Converts relative PDF paths into complete URLs.
-		if err != nil {                                // Checks whether URL conversion failed.
-			fmt.Printf("Skipping invalid URL %q: %v\n", href, err) // Prints information about the invalid URL.
-			continue                                               // Skips the invalid PDF link.
-		} // Ends the URL conversion error check.
+	matches := pdfHrefPattern.FindAllStringSubmatch(string(body), -1)
 
-		alreadyFound := false // Creates a flag used to detect duplicate PDF URLs on the same page.
+	pdfURLs := make([]string, 0, len(matches))
+	seen := make(map[string]bool, len(matches))
 
-		for _, existing := range pdfURLs { // Loops through the PDF URLs already discovered.
-			if existing == fullURL { // Checks whether this PDF URL was already found.
-				alreadyFound = true // Marks the URL as a duplicate.
-				break               // Stops searching because the duplicate was found.
-			} // Ends the duplicate comparison.
-		} // Ends the existing URL loop.
+	for _, match := range matches {
+		if len(match) < 2 {
+			continue
+		}
 
-		if !alreadyFound { // Checks whether this PDF URL is new.
-			pdfURLs = append(pdfURLs, fullURL) // Adds the new PDF URL to the list.
-		} // Ends the new URL check.
-	} // Ends the regex match loop.
+		href := strings.TrimSpace(match[1])
 
-	return pdfURLs, nil // Returns all discovered PDF URLs without an error.
-} // Ends the findPDFURLs function.
+		fullURL, err := makeAbsoluteURL(href, pageURL)
+		if err != nil {
+			fmt.Printf("Skipping invalid URL %q: %v\n", href, err)
+			continue
+		}
 
-func makeAbsoluteURL(href string, pageURL string) (string, error) { // Defines a function that converts relative links into absolute URLs.
-	if strings.HasPrefix(strings.ToLower(href), "http://") || // Checks whether the href already starts with HTTP.
-		strings.HasPrefix(strings.ToLower(href), "https://") { // Checks whether the href already starts with HTTPS.
-		return href, nil // Returns the URL unchanged because it is already absolute.
-	} // Ends the absolute URL check.
+		if seen[fullURL] {
+			continue
+		}
+		seen[fullURL] = true
 
-	base, err := url.Parse(pageURL) // Parses the webpage URL into a URL structure.
-	if err != nil {                 // Checks whether parsing the webpage URL failed.
-		return "", err // Returns the parsing error.
-	} // Ends the webpage URL parsing error check.
+		pdfURLs = append(pdfURLs, fullURL)
+	}
 
-	ref, err := url.Parse(href) // Parses the relative PDF path into a URL structure.
-	if err != nil {             // Checks whether parsing the PDF path failed.
-		return "", err // Returns the parsing error.
-	} // Ends the PDF path parsing error check.
+	return pdfURLs, nil
+}
 
-	return base.ResolveReference(ref).String(), nil // Combines the website URL with the relative PDF path and returns the complete URL.
-} // Ends the makeAbsoluteURL function.
+// fetch performs an HTTP GET request against targetURL and returns the
+// response body. It fails on any non-200 status code.
+func fetch(ctx context.Context, client *http.Client, targetURL string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("creating request: %w", err)
+	}
+	req.Header.Set("User-Agent", userAgent)
 
-func downloadPDF(pdfURL string) error { // Defines a function that downloads one PDF file.
-	parsedURL, err := url.Parse(pdfURL) // Parses the PDF URL so its filename can be extracted.
-	if err != nil {                     // Checks whether parsing the PDF URL failed.
-		return fmt.Errorf("invalid PDF URL %q: %w", pdfURL, err) // Returns an error containing the invalid URL.
-	} // Ends the PDF URL parsing error check.
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("requesting %s: %w", targetURL, err)
+	}
+	defer resp.Body.Close()
 
-	filename := filepath.Base(parsedURL.Path) // Extracts the filename from the PDF URL path.
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected status %d for %s", resp.StatusCode, targetURL)
+	}
 
-	filename, err = url.PathUnescape(filename) // Decodes URL-encoded characters such as %20 back into normal characters.
-	if err != nil {                            // Checks whether decoding the filename failed.
-		return fmt.Errorf("failed to decode filename: %w", err) // Returns the filename decoding error.
-	} // Ends the filename decoding error check.
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("reading response body: %w", err)
+	}
 
-	if filename == "" || filename == "." || filename == "/" { // Checks whether a usable filename could not be extracted.
-		return fmt.Errorf("could not determine filename from %s", pdfURL) // Returns an error explaining that the filename is missing.
-	} // Ends the filename validation.
+	return body, nil
+}
 
-	if !strings.HasSuffix(strings.ToLower(filename), ".pdf") { // Checks whether the extracted filename actually ends with .pdf.
-		return nil // Silently ignores files that are not PDFs.
-	} // Ends the PDF extension check.
+// makeAbsoluteURL resolves href against pageURL, turning a relative link
+// into a complete, absolute URL. Using url.ResolveReference (rather than a
+// manual "starts with http" check) correctly handles protocol-relative
+// links (e.g. "//cdn.example.com/x.pdf") and any other relative form. Only
+// http and https schemes are accepted.
+func makeAbsoluteURL(href, pageURL string) (string, error) {
+	base, err := url.Parse(pageURL)
+	if err != nil {
+		return "", fmt.Errorf("parsing page URL: %w", err)
+	}
 
-	outputPath := filepath.Join("PDFs", filename) // Builds the complete local path where the PDF will be stored.
+	ref, err := url.Parse(href)
+	if err != nil {
+		return "", fmt.Errorf("parsing href: %w", err)
+	}
 
-	if _, err := os.Stat(outputPath); err == nil { // Checks whether the PDF already exists in the PDFs directory.
-		fmt.Printf("[SKIP] Already exists: %s\n", filename) // Reports that the existing file will not be downloaded again.
-		return nil                                          // Stops processing this PDF because it already exists.
-	} else if !os.IsNotExist(err) { // Checks whether the file check failed for a reason other than the file not existing.
-		return fmt.Errorf("could not check existing file: %w", err) // Returns the filesystem error.
-	} // Ends the existing-file check.
+	resolved := base.ResolveReference(ref)
 
-	fmt.Printf("[DOWNLOAD] %s\n", pdfURL) // Displays the URL that is about to be downloaded.
+	switch resolved.Scheme {
+	case "http", "https":
+		return resolved.String(), nil
+	default:
+		return "", fmt.Errorf("unsupported URL scheme %q", resolved.Scheme)
+	}
+}
 
-	client := &http.Client{} // Creates an HTTP client for downloading the PDF.
+// sanitizeFilename lowercases name and reduces it to the safe character set
+// [a-z0-9_-]. Any run of one or more disallowed characters is collapsed into
+// a single underscore, and any run of two or more allowed separators
+// ("_"/"-") is collapsed into a single separator, so a special character is
+// never repeated back-to-back. Leading and trailing separators are trimmed.
+func sanitizeFilename(name string) string {
+	name = strings.ToLower(name)
+	name = invalidFilenameChars.ReplaceAllString(name, "_")
+	name = repeatedSeparators.ReplaceAllStringFunc(name, func(run string) string {
+		return run[:1]
+	})
+	return strings.Trim(name, "_-")
+}
 
-	req, err := http.NewRequest("GET", pdfURL, nil) // Creates an HTTP GET request for the PDF.
-	if err != nil {                                 // Checks whether creating the PDF request failed.
-		return err // Returns the request creation error.
-	} // Ends the request creation error check.
+// filenameFromURL derives a safe, local ".pdf" filename for pdfURL. It
+// returns an empty string with no error when the URL does not actually
+// point to a PDF file (so the caller can silently skip it).
+func filenameFromURL(pdfURL string) (string, error) {
+	parsed, err := url.Parse(pdfURL)
+	if err != nil {
+		return "", fmt.Errorf("invalid PDF URL %q: %w", pdfURL, err)
+	}
 
-	req.Header.Set("User-Agent", "Mozilla/5.0") // Uses a browser-like User-Agent for the PDF request.
+	raw, err := url.PathUnescape(filepath.Base(parsed.Path))
+	if err != nil {
+		return "", fmt.Errorf("decoding filename: %w", err)
+	}
 
-	resp, err := client.Do(req) // Sends the PDF download request.
-	if err != nil {             // Checks whether the PDF request failed.
-		return err // Returns the HTTP request error.
-	} // Ends the PDF request error check.
+	if raw == "" || raw == "." || raw == "/" {
+		return "", fmt.Errorf("could not determine filename from %s", pdfURL)
+	}
 
-	defer resp.Body.Close() // Ensures the PDF HTTP response body is closed after downloading.
+	if strings.ToLower(filepath.Ext(raw)) != ".pdf" {
+		return "", nil
+	}
 
-	if resp.StatusCode != http.StatusOK { // Checks whether the server returned HTTP 200 OK.
-		return fmt.Errorf("HTTP status %d for %s", resp.StatusCode, pdfURL) // Returns an error if the server returned another status.
-	} // Ends the HTTP status check.
+	base := sanitizeFilename(strings.TrimSuffix(raw, filepath.Ext(raw)))
+	if base == "" {
+		// The name sanitized down to nothing (e.g. it was entirely
+		// punctuation). Fall back to a short, stable hash of the URL so the
+		// file still gets a unique, valid name instead of being dropped.
+		sum := sha1.Sum([]byte(pdfURL))
+		base = fmt.Sprintf("document_%x", sum[:8])
+	}
 
-	tempPath := outputPath + ".part" // Creates a temporary filename used while the PDF is downloading.
+	return base + ".pdf", nil
+}
 
-	file, err := os.Create(tempPath) // Creates the temporary file for the downloaded PDF.
-	if err != nil {                  // Checks whether creating the temporary file failed.
-		return fmt.Errorf("failed to create %s: %w", tempPath, err) // Returns the file creation error.
-	} // Ends the temporary file creation error check.
+// dedupeFilename returns filename unchanged if it hasn't been claimed yet by
+// a different URL during this run. Otherwise it appends a numeric suffix
+// (e.g. "_2", "_3") until it finds a name that isn't taken, so two different
+// PDFs that happen to sanitize to the same name never overwrite one another.
+func dedupeFilename(filename, pdfURL string, usedFilenames map[string]string) string {
+	if owner, taken := usedFilenames[filename]; !taken || owner == pdfURL {
+		usedFilenames[filename] = pdfURL
+		return filename
+	}
 
-	_, copyErr := io.Copy(file, resp.Body) // Copies the PDF data from the HTTP response directly into the temporary file.
-	closeErr := file.Close()               // Closes the temporary file after the download finishes.
+	ext := filepath.Ext(filename)
+	base := strings.TrimSuffix(filename, ext)
 
-	if copyErr != nil { // Checks whether copying the PDF data failed.
-		os.Remove(tempPath)                               // Deletes the incomplete temporary download.
-		return fmt.Errorf("download failed: %w", copyErr) // Returns the download error.
-	} // Ends the download error check.
+	for i := 2; ; i++ {
+		candidate := fmt.Sprintf("%s_%d%s", base, i, ext)
+		if owner, taken := usedFilenames[candidate]; !taken || owner == pdfURL {
+			usedFilenames[candidate] = pdfURL
+			return candidate
+		}
+	}
+}
 
-	if closeErr != nil { // Checks whether closing the temporary file failed.
-		os.Remove(tempPath)                                     // Deletes the temporary file because it may not have been safely written.
-		return fmt.Errorf("failed to close file: %w", closeErr) // Returns the file closing error.
-	} // Ends the file closing error check.
+// downloadPDF downloads a single PDF into outputDir, skipping it if a file
+// with the same (sanitized) name has already been saved locally.
+func downloadPDF(ctx context.Context, client *http.Client, pdfURL string, usedFilenames map[string]string) (downloadStatus, error) {
+	filename, err := filenameFromURL(pdfURL)
+	if err != nil {
+		return downloadSkipped, err
+	}
+	if filename == "" {
+		// Matched the regex but doesn't actually resolve to a .pdf file.
+		return downloadSkipped, nil
+	}
 
-	if err := os.Rename(tempPath, outputPath); err != nil { // Renames the completed temporary file to its final PDF filename.
-		os.Remove(tempPath)                                         // Removes the temporary file if the rename operation failed.
-		return fmt.Errorf("failed to save %s: %w", outputPath, err) // Returns the rename error.
-	} // Ends the rename error check.
+	filename = dedupeFilename(filename, pdfURL, usedFilenames)
+	outputPath := filepath.Join(outputDir, filename)
 
-	fmt.Printf("[DONE] %s\n", outputPath) // Reports that the PDF was successfully downloaded.
+	if _, err := os.Stat(outputPath); err == nil {
+		fmt.Printf("[SKIP] Already exists: %s\n", filename)
+		return downloadSkipped, nil
+	} else if !os.IsNotExist(err) {
+		return downloadSkipped, fmt.Errorf("checking existing file: %w", err)
+	}
 
-	return nil // Indicates that the PDF download completed successfully.
-} // Ends the downloadPDF function.
+	fmt.Printf("[DOWNLOAD] %s\n", pdfURL)
+
+	var lastErr error
+	for attempt := 1; attempt <= maxDownloadAttempts; attempt++ {
+		if err := attemptDownload(ctx, client, pdfURL, outputPath); err != nil {
+			lastErr = err
+			fmt.Printf("  attempt %d/%d failed: %v\n", attempt, maxDownloadAttempts, err)
+			continue
+		}
+		fmt.Printf("[DONE] %s\n", outputPath)
+		return downloadCompleted, nil
+	}
+
+	return downloadSkipped, fmt.Errorf("giving up after %d attempts: %w", maxDownloadAttempts, lastErr)
+}
+
+// attemptDownload downloads pdfURL into a temporary "<outputPath>.part"
+// file and only renames it to outputPath once the download has finished
+// successfully. This means an interrupted or failed download can never be
+// mistaken for a complete PDF on a later run.
+func attemptDownload(ctx context.Context, client *http.Client, pdfURL, outputPath string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pdfURL, nil)
+	if err != nil {
+		return fmt.Errorf("creating request: %w", err)
+	}
+	req.Header.Set("User-Agent", userAgent)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("requesting file: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status %d", resp.StatusCode)
+	}
+
+	if ct := strings.ToLower(resp.Header.Get("Content-Type")); ct != "" &&
+		!strings.Contains(ct, "pdf") && !strings.Contains(ct, "octet-stream") {
+		fmt.Printf("  warning: unexpected Content-Type %q\n", ct)
+	}
+
+	tempPath := outputPath + ".part"
+
+	file, err := os.Create(tempPath)
+	if err != nil {
+		return fmt.Errorf("creating %s: %w", tempPath, err)
+	}
+
+	written, copyErr := io.Copy(file, resp.Body)
+	closeErr := file.Close()
+
+	if copyErr != nil {
+		os.Remove(tempPath)
+		return fmt.Errorf("writing file: %w", copyErr)
+	}
+	if closeErr != nil {
+		os.Remove(tempPath)
+		return fmt.Errorf("closing file: %w", closeErr)
+	}
+	if written == 0 {
+		os.Remove(tempPath)
+		return fmt.Errorf("downloaded file is empty")
+	}
+
+	if err := os.Rename(tempPath, outputPath); err != nil {
+		os.Remove(tempPath)
+		return fmt.Errorf("saving %s: %w", outputPath, err)
+	}
+
+	return nil
+}
