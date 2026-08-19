@@ -41,6 +41,8 @@ const (
 var pages = []string{
 	"https://www.uniarch.cn/Support/Download/Product_Resource/Network_Cameras/",
 	"https://www.uniarch.cn/Support/Download/Brochures/",
+	"https://www.uniarch.cn/Support/Download/Product_Installation/",
+	"https://www.uniarch.cn/Support/Download/Datasheet/Quick_Guide/",
 }
 
 // pdfHrefPattern matches href attribute values that point to a .pdf file,
